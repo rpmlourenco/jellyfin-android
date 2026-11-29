@@ -50,10 +50,13 @@ class FileDownloader(
         val response = okHttpClient.newCall(request).await()
 
         // 416 (Requested Range Not Satisfiable) can happen when we've already fully downloaded the file
-        if (response.code == 416 && rangeStart != null && rangeStart >= response.getContentRange().total) return response
+        if (response.code == 416 && rangeStart == response.getContentRange()?.total) return response
 
         // Throw for other unsuccessful responses
-        if (!response.isSuccessful) throw IOException("Unexpected response $response")
+        if (!response.isSuccessful) {
+            response.close()
+            throw IOException("Unexpected response $response")
+        }
 
         return response
     }
@@ -79,7 +82,7 @@ class FileDownloader(
     }
 
     private fun Response.getContentRange() = when (code) {
-        200 -> requireNotNull(header("Content-Length")).let(ContentRange::fromContentLengthHeader)
+        200 -> header("Content-Length")?.let(ContentRange::fromContentLengthHeader)
         206, 416 -> requireNotNull(header("Content-Range")).let(ContentRange::fromContentRangeHeader)
         else -> error("Invalid response code $code")
     }
@@ -92,13 +95,15 @@ class FileDownloader(
         val contentRange = response.getContentRange()
 
         val output = ParcelFileDescriptor.AutoCloseOutputStream(to)
-        output.channel.position(contentRange.start)
+        val start = contentRange?.start ?: 0L
+        output.channel.position(start)
+        if (start == 0L) output.channel.truncate(0)
 
         val inputStream = response.body?.byteStream() ?: error("Response does not contain a body")
         inputStream.use { inputStream ->
             output.use { outputFile ->
                 val buffer = ByteArray(10240)
-                var totalRead = contentRange.start
+                var totalRead = start
                 var bytesRead: Int
                 while (inputStream.read(buffer).also { bytesRead = it } != -1) {
                     coroutineContext.ensureActive()
@@ -106,7 +111,7 @@ class FileDownloader(
                     outputFile.write(buffer, 0, bytesRead)
                     totalRead += bytesRead
 
-                    progressCallback.onProgress(totalRead, contentRange.total)
+                    if (contentRange != null) progressCallback.onProgress(totalRead, contentRange.total)
                 }
             }
         }
@@ -118,8 +123,11 @@ class FileDownloader(
         to: ParcelFileDescriptor,
         progressCallback: ProgressCallback = ProgressCallback.Empty,
     ) {
-        val rangeStart = to.statSize
-        val response = download(api, from, rangeStart)
-        save(response, to, progressCallback)
+        to.use {
+            val rangeStart = to.statSize.takeIf { it > 0 }
+            download(api, from, rangeStart).use { response ->
+                if (response.code != 416) save(response, to, progressCallback)
+            }
+        }
     }
 }

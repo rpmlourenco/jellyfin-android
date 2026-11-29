@@ -85,6 +85,10 @@ class QueueManager(
             else -> playOptions.mediaSourceId?.toUUIDOrNull()
         } ?: return PlayerException.InvalidPlayOptions()
 
+        if (playOptions.playFromDownloads == true) {
+            return startDownloadPlayback(itemId)
+        }
+
         val maxStreamingBitrate = preferences?.let {
             withContext(Dispatchers.IO) {
                 runCatching {
@@ -95,23 +99,15 @@ class QueueManager(
             }.getOrNull()
         }
 
-        when (playOptions.playFromDownloads) {
-            true -> playOptions.mediaSourceId?.let {
-                startDownloadPlayback(
-                    itemId = itemId,
-                    playWhenReady = true,
-                )
-            }
-            else -> startRemotePlayback(
-                itemId = itemId,
-                mediaSourceId = playOptions.mediaSourceId,
-                maxStreamingBitrate = maxStreamingBitrate,
-                startTime = playOptions.startPosition,
-                audioStreamIndex = playOptions.audioStreamIndex,
-                subtitleStreamIndex = playOptions.subtitleStreamIndex,
-                playWhenReady = true,
-            )
-        }
+        startRemotePlayback(
+            itemId = itemId,
+            mediaSourceId = playOptions.mediaSourceId,
+            maxStreamingBitrate = maxStreamingBitrate,
+            startTime = playOptions.startPosition,
+            audioStreamIndex = playOptions.audioStreamIndex,
+            subtitleStreamIndex = playOptions.subtitleStreamIndex,
+            playWhenReady = true,
+        )
 
         return null
     }

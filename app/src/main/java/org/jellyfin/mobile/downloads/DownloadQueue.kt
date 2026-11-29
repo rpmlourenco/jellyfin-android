@@ -11,12 +11,17 @@ import org.jellyfin.mobile.app.StorageManager
 import org.jellyfin.mobile.data.dao.DownloadDao
 import org.jellyfin.mobile.data.entity.DownloadFileEntity
 import org.jellyfin.mobile.data.entity.DownloadFiles
+import org.jellyfin.mobile.player.deviceprofile.DeviceProfileBuilder
 import org.jellyfin.sdk.api.client.ApiClient
 import org.jellyfin.sdk.api.client.extensions.imageApi
 import org.jellyfin.sdk.api.client.extensions.libraryApi
+import org.jellyfin.sdk.api.client.extensions.mediaInfoApi
 import org.jellyfin.sdk.model.api.ImageFormat
 import org.jellyfin.sdk.model.api.ImageType
 import org.jellyfin.sdk.model.api.MediaStreamType
+import org.jellyfin.sdk.model.api.MediaType
+import org.jellyfin.sdk.model.api.PlaybackInfoDto
+import org.jellyfin.sdk.model.serializer.toUUIDOrNull
 import java.io.IOException
 
 class DownloadQueue(
@@ -26,6 +31,7 @@ class DownloadQueue(
     private val downloadNotificationManager: DownloadNotificationManager,
     private val storageManager: StorageManager,
     okHttpClient: OkHttpClient,
+    private val deviceProfileBuilder: DeviceProfileBuilder,
 ) {
     private data class QueuedFile(val file: DownloadFileEntity, val remoteUri: Uri)
 
@@ -59,7 +65,8 @@ class DownloadQueue(
         val api = apiClientController.getApiClient(downloadWithFiles.download.serverId, downloadWithFiles.download.userId)
 
         try {
-            val queuedFiles = prepareFiles(api, downloadWithFiles)
+            val preparedDownload = resolveDownloadMediaSource(api, downloadWithFiles)
+            val queuedFiles = prepareFiles(api, preparedDownload)
 
             val notificationProgressCallback = downloadNotificationManager.downloadFile(
                 downloadWithFiles.download.id,
@@ -71,7 +78,7 @@ class DownloadQueue(
             }
 
             notificationProgressCallback.onEnd()
-            downloadDao.update(downloadWithFiles.download.copy(status = DownloadStatus.DOWNLOADED))
+            downloadDao.update(preparedDownload.download.copy(status = DownloadStatus.DOWNLOADED))
         } catch (e: CancellationException) {
             // The download could've been canceled by the app, in which case we need to refresh it before making changes
             val download = downloadDao.getDownload(downloadWithFiles.download.id)
@@ -86,6 +93,33 @@ class DownloadQueue(
             downloadDao.update(downloadWithFiles.download.copy(status = DownloadStatus.ERROR))
             throw e
         }
+    }
+
+    private suspend fun resolveDownloadMediaSource(api: ApiClient, files: DownloadFiles): DownloadFiles {
+        val download = files.download
+        val item = download.item
+        if (item.mediaType != MediaType.VIDEO) return files
+
+        val response = api.mediaInfoApi.getPostedPlaybackInfo(
+            itemId = download.itemId,
+            data = PlaybackInfoDto(
+                deviceProfile = deviceProfileBuilder.getDeviceProfile(),
+                autoOpenLiveStream = false,
+            ),
+        ).content
+        val source = response.mediaSources.firstOrNull { item.path != null && it.path == item.path }
+            ?: response.mediaSources.firstOrNull { it.id?.toUUIDOrNull() == download.itemId }
+            ?: response.mediaSources.singleOrNull()
+            ?: error("No playback information for the downloaded video")
+        val streams = source.mediaStreams.orEmpty().map { stream ->
+            if (stream.type != MediaStreamType.SUBTITLE) return@map stream
+            val localCodec = if (stream.isExternal && stream.isTextSubtitleStream == true) "srt" else stream.codec
+            stream.copy(codec = localCodec, deliveryUrl = null)
+        }
+        // Keep the server's default subtitle index and the exact source used to download the sidecars.
+        val offlineSource = source.copy(mediaStreams = streams, transcodingUrl = null)
+        val offlineItem = item.copy(mediaSources = listOf(offlineSource))
+        return files.copy(download = download.copy(item = offlineItem))
     }
 
     private suspend fun download(
@@ -114,10 +148,13 @@ class DownloadQueue(
                 progressCallback = progressCallback,
             )
 
-            // Update file record with final size and status
+            val size = DocumentFile.fromSingleUri(context, file.uri)?.length() ?: 0L
+            if (file.type == DownloadFileType.SUBTITLE && size == 0L) {
+                error("Empty subtitle file ${file.fileName}")
+            }
             downloadDao.updateFile(
                 file.copy(
-                    size = DocumentFile.fromSingleUri(context, file.uri)?.length() ?: 0L,
+                    size = size,
                     status = DownloadStatus.DOWNLOADED,
                 ),
             )
@@ -177,12 +214,9 @@ class DownloadQueue(
             if (stream.codec?.lowercase() !in setOf("srt", "subrip")) return@mapNotNull null
 
             val fileName = fileNames[stream.index] ?: return@mapNotNull null
-            // Item metadata may describe an external track without a playback delivery URL.
-            val deliveryUrl = stream.deliveryUrl?.takeIf(String::isNotBlank) ?: run {
-                val itemId = downloadWithFiles.download.itemId
-                val sourceId = Uri.encode(mediaSource.id ?: itemId.toString().replace("-", ""))
-                "/Videos/$itemId/$sourceId/Subtitles/${stream.index}/Stream.srt"
-            }
+            val itemId = downloadWithFiles.download.itemId
+            val sourceId = Uri.encode(mediaSource.id ?: itemId.toString().replace("-", ""))
+            val deliveryUrl = "/Videos/$itemId/$sourceId/Subtitles/${stream.index}/Stream.srt"
 
             QueuedFile(
                 file = createOrUpdateFile(
