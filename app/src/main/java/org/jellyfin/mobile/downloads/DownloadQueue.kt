@@ -177,7 +177,12 @@ class DownloadQueue(
             if (stream.codec?.lowercase() !in setOf("srt", "subrip")) return@mapNotNull null
 
             val fileName = fileNames[stream.index] ?: return@mapNotNull null
-            val deliveryUrl = stream.deliveryUrl ?: return@mapNotNull null
+            // Item metadata may describe an external track without a playback delivery URL.
+            val deliveryUrl = stream.deliveryUrl?.takeIf(String::isNotBlank) ?: run {
+                val itemId = downloadWithFiles.download.itemId
+                val sourceId = Uri.encode(mediaSource.id ?: itemId.toString().replace("-", ""))
+                "/Videos/$itemId/$sourceId/Subtitles/${stream.index}/Stream.srt"
+            }
 
             QueuedFile(
                 file = createOrUpdateFile(

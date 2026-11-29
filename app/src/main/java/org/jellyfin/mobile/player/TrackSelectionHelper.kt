@@ -121,8 +121,9 @@ class TrackSelectionHelper(
         // If the selected subtitle stream requires encoding or the current subtitle is baked into the stream,
         // we need to restart playback.
         if (
-            selectedMediaStream?.deliveryMethod == SubtitleDeliveryMethod.ENCODE ||
-            mediaSource.selectedSubtitleStream?.deliveryMethod == SubtitleDeliveryMethod.ENCODE
+            mediaSource !is LocalJellyfinMediaSource &&
+            (selectedMediaStream?.deliveryMethod == SubtitleDeliveryMethod.ENCODE ||
+                mediaSource.selectedSubtitleStream?.deliveryMethod == SubtitleDeliveryMethod.ENCODE)
         ) {
             return viewModel.queueManager.selectSubtitleStreamAndRestartPlayback(selectedMediaStream)
         }
@@ -144,7 +145,9 @@ class TrackSelectionHelper(
         subtitleStream: MediaStream?,
         initial: Boolean,
     ): Boolean {
+        val localSidecar = mediaSource is LocalJellyfinMediaSource && subtitleStream?.isExternal == true
         when {
+            localSidecar -> Unit // Confirm the local track exists before updating the selection.
             // Fast-pass: Skip execution on subsequent calls with the same selection
             !initial && subtitleStream === mediaSource.selectedSubtitleStream -> return true
             // Apply selection in media source, abort on failure
@@ -185,11 +188,15 @@ class TrackSelectionHelper(
             SubtitleDeliveryMethod.EXTERNAL -> {
                 // For external subtitles, we can simply match the ID that we set when creating the player media source.
                 for (group in player.currentTracks.groups) {
+                    if (group.type != C.TRACK_TYPE_TEXT) continue
                     val formatId = group.getTrackFormat(0).id ?: continue
                     val originalFormatPrefixIndex = formatId.indexOf(ExternalSubtitleStream.ID_PREFIX)
                     if (originalFormatPrefixIndex < 0) continue
                     val originalFormatId = formatId.substring(originalFormatPrefixIndex)
                     if (originalFormatId == "${ExternalSubtitleStream.ID_PREFIX}${subtitleStream.index}") {
+                        if (localSidecar &&
+                            (!group.isTrackSupported(0) || !mediaSource.selectSubtitleStream(subtitleStream))
+                        ) return false
                         return trackSelector.selectTrackByTypeAndGroup(C.TRACK_TYPE_TEXT, group.mediaTrackGroup)
                     }
                 }

@@ -139,11 +139,18 @@ class QueueManager(
             downloadPath = download.path,
             files = files,
         )
+        val localSubtitleIds = localSubtitles.configurations.map { it.id }.toSet()
+        val localSourceInfo = sourceInfo.copy(
+            mediaStreams = sourceInfo.mediaStreams.orEmpty().filter { stream ->
+                stream.type != MediaStreamType.SUBTITLE || !stream.isExternal ||
+                    "${ExternalSubtitleStream.ID_PREFIX}${stream.index}" in localSubtitleIds
+            },
+        )
 
         val mediaSource = LocalJellyfinMediaSource(
             itemId = download.itemId,
             item = download.item,
-            sourceInfo = sourceInfo,
+            sourceInfo = localSourceInfo,
             playSessionId = download.id.toString(),
             playbackDetails = PlaybackDetails(startTime, audioStreamIndex, subtitleStreamIndex),
             remoteFileUri = mainFile.uri,
@@ -458,6 +465,7 @@ class QueueManager(
     ): LocalSubtitleData {
         val itemLocation = storageManager.findDirectory(downloadPath)
         val fileNames = getDownloadSubtitleFileNames(mainFileName, sourceInfo.mediaStreams.orEmpty())
+        val expectedNames = fileNames.values.map { it.lowercase() }.toSet()
         val baseName = mainFileName.substringBeforeLast('.', mainFileName)
         val externalSrtStreams = sourceInfo.mediaStreams.orEmpty().filter { stream ->
             stream.type == MediaStreamType.SUBTITLE &&
@@ -470,28 +478,28 @@ class QueueManager(
 
         val sidecarFiles = itemLocation?.listFiles().orEmpty().filter { file ->
             val name = file.name ?: return@filter false
-            if (!file.isFile || !name.endsWith(".srt", ignoreCase = true)) return@filter false
+            if (!file.isFile || file.length() == 0L || !name.endsWith(".srt", ignoreCase = true)) return@filter false
 
             val subtitleBase = name.substringBeforeLast('.', name)
-            subtitleBase.equals(baseName, ignoreCase = true) ||
+            name.lowercase() in expectedNames ||
+                subtitleBase.equals(baseName, ignoreCase = true) ||
                 subtitleBase.startsWith("$baseName.", ignoreCase = true)
         }
 
         for (stream in externalSrtStreams) {
             val mimeType = CodecHelpers.getSubtitleMimeType(stream.codec) ?: continue
-            val expectedName = fileNames[stream.index]
+            val expectedName = fileNames[stream.index] ?: continue
 
             val trackedFile = files.firstOrNull {
                 it.type == DownloadFileType.SUBTITLE &&
-                    (expectedName == null || it.fileName.equals(expectedName, ignoreCase = true))
+                    it.fileName.equals(expectedName, ignoreCase = true)
             }
             val trackedDocument = trackedFile
                 ?.let { DocumentFile.fromSingleUri(viewModel.getApplication(), it.uri) }
-                ?.takeIf(DocumentFile::exists)
+                ?.takeIf { it.isFile && it.length() > 0 }
 
             val localFile = trackedDocument
-                ?: expectedName?.let { expected -> sidecarFiles.firstOrNull { it.name.equals(expected, ignoreCase = true) } }
-                ?: sidecarFiles.firstOrNull { it.uri !in usedUris }
+                ?: sidecarFiles.firstOrNull { it.name.equals(expectedName, ignoreCase = true) }
                 ?: continue
 
             usedUris += localFile.uri
